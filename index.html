@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Costume Dept Booking</title>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #f5f5f5; color: #1a1a1a; }
+    input, select, textarea, button { font-family: inherit; font-size: 14px; padding: 8px 12px; border-radius: 8px; border: 0.5px solid #ccc; width: 100%; outline: none; background: #fff; color: #1a1a1a; }
+    input:focus, select:focus, textarea:focus { border-color: #888; }
+    button { cursor: pointer; width: auto; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useEffect } = React;
+
+    const STORAGE_KEY = "costume-booking-v6";
+    const GAS_URL = "https://script.google.com/a/macros/theheartofriverdale.com/s/AKfycbwtnggoXYEIm6bzxMVNFqp8s7dxK6n1xOt_aMvo8US-IutaySeWHNtFDHza-EYiT5I/exec";
+    const DURATIONS = [15, 30, 45, 60, 90];
+    const DAYS = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
+    const DEFAULT_FITTING = { days:["Mon","Tue","Thu","Fri"], timeFrom:"16:00", timeTo:"17:00", note:"Excluding public holidays" };
+    const DEFAULT_OFFICE = { days:["Mon","Tue","Thu","Fri"], timeFrom:"13:30", timeTo:"17:00", note:"Excluding public holidays" };
+    const DEFAULT_SCHEDULE = { dateFrom:"", dateTo:"", activeDays:["Mon","Tue","Thu","Fri"], timeFrom:"13:30", timeTo:"17:00", interval:30, customTimes:[], useCustomTimes:false, exceptions:[] };
+
+    function genId() { return Date.now().toString(36) + Math.random().toString(36).slice(2,6); }
+    function toDate(s) { return new Date(s+"T00:00:00"); }
+    function fmtDate(d) {
+      if (!d) return "";
+      return toDate(d).toLocaleDateString("en-US",{weekday:"short",month:"short",day:"numeric",year:"numeric"});
+    }
+    function fmtTime(t) {
+      if (!t) return "";
+      const [h,m]=t.split(":");
+      const hr=+h; return `${hr%12||12}:${m} ${hr>=12?"PM":"AM"}`;
+    }
+    function getDayAbbr(ds) { return ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][toDate(ds).getDay()]; }
+    function isDateAllowed(ds,settings) { return settings.days.includes(getDayAbbr(ds)); }
+    function addDays(ds,n) { const d=toDate(ds); d.setDate(d.getDate()+n); return d.toISOString().slice(0,10); }
+    function timeOptions(from,to,interval) {
+      const opts=[]; const [fh,fm]=from.split(":").map(Number); const [th,tm]=to.split(":").map(Number);
+      let h=fh,m=fm;
+      while(h*60+m<=th*60+tm){ opts.push(`${String(h).padStart(2,"0")}:${String(m).padStart(2,"0")}`); m+=interval; if(m>=60){h++;m-=60;} }
+      return opts;
+    }
+    function availText(s) { return `${s.days.join(", ")} · ${fmtTime(s.timeFrom)}–${fmtTime(s.timeTo)}${s.note?` (${s.note})`:""}` }
+    function generateSlots(schedule,existing) {
+      const {dateFrom,dateTo,activeDays,times,exceptions}=schedule;
+      if(!dateFrom||!dateTo||!activeDays.length||!times.length) return [];
+      const excSet=new Set(exceptions); const slots=[];
+      let cur=dateFrom;
+      while(cur<=dateTo){
+        const day=getDayAbbr(cur);
+        if(activeDays.includes(day)&&!excSet.has(cur)){
+          times.forEach(t=>{ if(!existing.some(s=>s.date===cur&&s.time===t)) slots.push({id:genId(),date:cur,time:t,booked:false}); });
+        }
+        cur=addDays(cur,1);
+      }
+      return slots;
+    }
+    function makeGCalLink(booking) {
+      const dt = booking.slotDate.replace(/-/g,"");
+      const [h,m] = booking.slotTime.split(":");
+      const start = `${dt}T${String(h).padStart(2,"0")}${m}00`;
+      const endH = String((+h+1)%24).padStart(2,"0");
+      const end = `${dt}T${endH}${m}00`;
+      const title = encodeURIComponent(`Costume Dept – ${purposeLabel(booking.purpose)}`);
+      const details = encodeURIComponent(`Booking request submitted. Awaiting confirmation.\n\nName: ${booking.name}\nPurpose: ${purposeLabel(booking.purpose)}`);
+      return `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${title}&dates=${start}/${end}&details=${details}`;
+    }
+    const purposeLabel=id=>({rental:"Costume Rental",fitting:"Costume Fitting",consulting:"Consulting"}[id]||id);
+    const statusLabel=id=>({outsider:"Outsider",teacher:"Heart Teacher",student:"Student"}[id]||id);
+
+    function Badge({status}){
+      const map={pending:{bg:"#faeeda",color:"#854f0b",label:"Pending"},approved:{bg:"#eaf3de",color:"#3b6d11",label:"Approved"},cancelled:{bg:"#fcebeb",color:"#a32d2d",label:"Cancelled"}};
+      const s=map[status]||map.pending;
+      return React.createElement('span',{style:{background:s.bg,color:s.color,fontSize:12,padding:"2px 10px",borderRadius:20,fontWeight:500}},s.label);
+    }
+
+    function SelectableOption({label,selected,onClick}){
+      return React.createElement('div',{onClick,style:{padding:"11px 14px",border:selected?"2px solid #1a1a1a":"0.5px solid #ccc",borderRadius:10,cursor:"pointer",fontSize:14,fontWeight:selected?500:400,background:selected?"#f0f0f0":"#fff",display:"flex",alignItems:"center",justifyContent:"space-between",userSelect:"none"}},
+        React.createElement('span',null,label),
+        selected&&React.createElement('span',{style:{fontSize:15}},"✓")
+      );
+    }
+
+    function CalendarPicker({slots,selectedId,onSelect}){
+      const today=new Date().toISOString().slice(0,10);
+      const future=slots.filter(s=>s.date>=today);
+      const byDate={};
+      future.forEach(s=>{ if(!byDate[s.date]) byDate[s.date]=[]; byDate[s.date].push(s); });
+      const firstDate=future.length?future.reduce((a,b)=>a.date<b.date?a:b).date:today;
+      const init=toDate(firstDate);
+      const [viewYear,setViewYear]=useState(init.getFullYear());
+      const [viewMonth,setViewMonth]=useState(init.getMonth());
+      const [selectedDate,setSelectedDate]=useState(null);
+      const monthStart=new Date(viewYear,viewMonth,1);
+      const monthEnd=new Date(viewYear,viewMonth+1,0);
+      const startPad=(monthStart.getDay()+6)%7;
+      const totalCells=startPad+monthEnd.getDate();
+      const weeks=Math.ceil(totalCells/7);
+      const monthName=new Date(viewYear,viewMonth,1).toLocaleString("en-US",{month:"long"});
+      function prevMonth(){ if(viewMonth===0){setViewMonth(11);setViewYear(y=>y-1);}else setViewMonth(m=>m-1); setSelectedDate(null); }
+      function nextMonth(){ if(viewMonth===11){setViewMonth(0);setViewYear(y=>y+1);}else setViewMonth(m=>m+1); setSelectedDate(null); }
+      const selSlot=slots.find(s=>s.id===selectedId);
+      return React.createElement('div',null,
+        React.createElement('div',{style:{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:12}},
+          React.createElement('button',{onClick:prevMonth,style:{background:"none",border:"0.5px solid #ccc",borderRadius:8,padding:"4px 12px",cursor:"pointer",fontSize:16,width:"auto"}},"‹"),
+          React.createElement('span',{style:{fontWeight:500,fontSize:15}},`${monthName} ${viewYear}`),
+          React.createElement('button',{onClick:nextMonth,style:{background:"none",border:"0.5px solid #ccc",borderRadius:8,padding:"4px 12px",cursor:"pointer",fontSize:16,width:"auto"}},"›")
+        ),
+        React.createElement('div',{style:{display:"grid",gridTemplateColumns:"repeat(7,1fr)",gap:2,marginBottom:4}},
+          ["M","T","W","T","F","S","S"].map((d,i)=>React.createElement('div',{key:i,style:{textAlign:"center",fontSize:12,color:"#888",padding:"4px 0"}},d))
+        ),
+        React.createElement('div',{style:{display:"grid",gridTemplateColumns:"repeat(7,1fr)",gap:2}},
+          Array.from({length:weeks*7}).map((_,i)=>{
+            const dayNum=i-startPad+1;
+            if(dayNum<1||dayNum>monthEnd.getDate()) return React.createElement('div',{key:i});
+            const ds=`${viewYear}-${String(viewMonth+1).padStart(2,"0")}-${String(dayNum).padStart(2,"0")}`;
+            const daySlots=byDate[ds]||[];
+            const hasOpen=daySlots.some(s=>!s.booked);
+            const allBooked=daySlots.length>0&&daySlots.every(s=>s.booked);
+            const isPast=ds<today;
+            const isSelected=selectedDate===ds;
+            let bg="transparent",border="0.5px solid transparent",color="#1a1a1a",cursor="default";
+            if(isPast){ color="#bbb"; }
+            else if(hasOpen){ bg=isSelected?"#1a1a1a":"#f0f0f0"; border=`0.5px solid ${isSelected?"#1a1a1a":"#ccc"}`; color=isSelected?"#fff":"#1a1a1a"; cursor="pointer"; }
+            else if(allBooked){ bg="#f0f0f0"; color="#bbb"; }
+            return React.createElement('div',{key:i,onClick:()=>hasOpen&&!isPast&&setSelectedDate(isSelected?null:ds),style:{textAlign:"center",padding:"6px 2px",borderRadius:8,background:bg,border,color,cursor,userSelect:"none"}},
+              React.createElement('span',{style:{fontSize:13}},dayNum),
+              hasOpen&&!isPast&&React.createElement('div',{style:{display:"flex",justifyContent:"center",gap:2,marginTop:2}},
+                daySlots.filter(s=>!s.booked).slice(0,3).map((_,di)=>React.createElement('div',{key:di,style:{width:4,height:4,borderRadius:2,background:isSelected?"#fff":"#3b6d11"}}))
+              ),
+              allBooked&&React.createElement('div',{style:{fontSize:9,color:"#bbb",marginTop:1}},"full")
+            );
+          })
+        ),
+        selectedDate&&byDate[selectedDate]&&React.createElement('div',{style:{marginTop:16}},
+          React.createElement('p',{style:{fontSize:13,fontWeight:500,margin:"0 0 8px"}},fmtDate(selectedDate)),
+          React.createElement('div',{style:{display:"flex",flexWrap:"wrap",gap:8}},
+            [...byDate[selectedDate]].sort((a,b)=>a.time>b.time?1:-1).map(s=>{
+              const isChosen=s.id===selectedId;
+              return React.createElement('div',{key:s.id,onClick:()=>!s.booked&&onSelect(s.id),style:{padding:"8px 16px",borderRadius:20,fontSize:13,fontWeight:isChosen?500:400,cursor:s.booked?"not-allowed":"pointer",userSelect:"none",border:isChosen?"2px solid #1a1a1a":s.booked?"0.5px solid #ddd":"0.5px solid #ccc",background:isChosen?"#1a1a1a":s.booked?"#f5f5f5":"#fff",color:isChosen?"#fff":s.booked?"#bbb":"#1a1a1a",display:"flex",alignItems:"center",gap:6}},
+                fmtTime(s.time),
+                isChosen&&React.createElement('span',{style:{fontSize:12}},"✓"),
+                s.booked&&React.createElement('span',{style:{fontSize:11,opacity:0.6}},"booked")
+              );
+            })
+          )
+        ),
+        selSlot&&React.createElement('div',{style:{marginTop:12,padding:"10px 14px",borderRadius:10,background:"#eaf3de",border:"0.5px solid #3b6d11",fontSize:13,color:"#3b6d11",display:"flex",alignItems:"center",gap:8}},
+          React.createElement('span',null,"✓"),
+          React.createElement('span',null,React.createElement('b',null,fmtDate(selSlot.date))," at ",React.createElement('b',null,fmtTime(selSlot.time))," selected")
+        ),
+        future.length===0&&React.createElement('p',{style:{fontSize:13,color:"#888",textAlign:"center",padding:"20px 0"}},"No available slots at the moment.")
+      );
+    }
+
+    function App() {
+      const [view,setView]=useState("home");
+      const [data,setDataState]=useState({slots:[],bookings:[],fittingSettings:DEFAULT_FITTING,officeSettings:DEFAULT_OFFICE});
+      const [loading,setLoading]=useState(true);
+      const [isAdmin,setIsAdmin]=useState(false);
+      const [adminPw,setAdminPw]=useState("");
+      const [adminError,setAdminError]=useState(false);
+
+      useEffect(()=>{
+        const saved=localStorage.getItem(STORAGE_KEY);
+        if(saved) setDataState(JSON.parse(saved));
+        setLoading(false);
+      },[]);
+
+      function setData(updater){
+        setDataState(prev=>{
+          const next=typeof updater==="function"?updater(prev):updater;
+          localStorage.setItem(STORAGE_KEY,JSON.stringify(next));
+          return next;
+        });
+      }
+      function tryAdmin(){ if(adminPw==="admin1234"){setIsAdmin(true);setAdminError(false);setView("admin");}else setAdminError(true); }
+
+      if(loading) return React.createElement('div',{style:{padding:40,textAlign:"center",color:"#888"}},"Loading...");
+
+      return React.createElement('div',{style:{maxWidth:580,margin:"0 auto",padding:"24px 16px"}},
+        React.createElement('div',{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:24}},
+          React.createElement('div',null,
+            React.createElement('h1',{style:{fontWeight:500,fontSize:22,margin:0}},"Costume Dept"),
+            React.createElement('p',{style:{fontSize:13,color:"#888",margin:0}},"Book an appointment")
+          ),
+          React.createElement('button',{onClick:()=>setView(view==="admin"?"home":"admin-login"),style:{fontSize:12,color:"#888",background:"none",border:"0.5px solid #ddd",borderRadius:20,padding:"4px 12px",cursor:"pointer"}},view==="admin"?"Guest view":"Staff login")
+        ),
+        view==="home"&&React.createElement('div',{style:{display:"flex",flexDirection:"column",gap:12}},
+          React.createElement('p',{style:{fontSize:14,color:"#888",margin:0}},"Please book an appointment before visiting the Costume Department."),
+          React.createElement('button',{onClick:()=>setView("book"),style:{padding:"14px",borderRadius:12,border:"none",background:"#1a1a1a",color:"#fff",cursor:"pointer",fontWeight:500,fontSize:15,width:"100%"}},"Book an appointment")
+        ),
+        view==="book"&&React.createElement('div',{style:{border:"0.5px solid #ddd",borderRadius:14,padding:"20px 18px",background:"#fff"}},
+          React.createElement(BookingForm,{data,setData,onDone:()=>setView("home")})
+        ),
+        view==="admin-login"&&!isAdmin&&React.createElement('div',{style:{border:"0.5px solid #ddd",borderRadius:14,padding:"28px 24px",background:"#fff",maxWidth:340,margin:"0 auto"}},
+          React.createElement('h3',{style:{fontWeight:500,fontSize:16,margin:"0 0 14px"}},"Staff login"),
+          React.createElement('input',{type:"password",placeholder:"Password",value:adminPw,onChange:e=>setAdminPw(e.target.value),onKeyDown:e=>e.key==="Enter"&&tryAdmin(),style:{width:"100%",marginBottom:10}}),
+          adminError&&React.createElement('p',{style:{fontSize:12,color:"#a32d2d",margin:"0 0 10px"}},"Incorrect password."),
+          React.createElement('button',{onClick:tryAdmin,style:{width:"100%",padding:"10px",borderRadius:8,border:"none",background:"#1a1a1a",color:"#fff",cursor:"pointer",fontWeight:500}},"Login"),
+          React.createElement('p',{style:{fontSize:11,color:"#888",marginTop:10,textAlign:"center"}},"Demo password: admin1234")
+        ),
+        view==="admin"&&isAdmin&&React.createElement('div',{style:{border:"0.5px solid #ddd",borderRadius:14,padding:"20px 18px",background:"#fff"}},
+          React.createElement(AdminPanel,{data,setData})
+        )
+      );
+    }
+
+    // Minimal stubs for AdminPanel and BookingForm
+    function AdminPanel({data,setData}){
+      const [tab,setTab]=useState("bookings");
+      const bookings=data.bookings||[];
+      const slots=data.slots||[];
+      const fitting=data.fittingSettings||DEFAULT_FITTING;
+      const office=data.officeSettings||DEFAULT_OFFICE;
+      const savedSchedule=data.savedSchedule||null;
+      function updateStatus(bid,status){ setData(d=>({...d,bookings:(d.bookings||[]).map(b=>b.id===bid?{...b,status}:b)})); }
+      function addSlots(ns){ setData(d=>({...d,slots:[...(d.slots||[]),...ns]})); }
+      function removeSlot(id){ setData(d=>({...d,slots:(d.slots||[]).filter(s=>s.id!==id)})); }
+      function saveSchedule(sch){ setData(d=>({...d,savedSchedule:sch})); }
+      return React.createElement('div',null,
+        React.createElement('div',{style:{display:"flex",gap:6,marginBottom:20,flexWrap:"wrap"}},
+          ["bookings","slots","availability"].map(t=>
+            React.createElement('button',{key:t,onClick:()=>setTab(t),style:{padding:"6px 14px",borderRadius:20,border:"0.5px solid #ccc",background:tab===t?"#1a1a1a":"transparent",color:tab===t?"#fff":"#1a1a1a",cursor:"pointer",fontSize:13,fontWeight:500}},
+              t==="bookings"?"Requests":t==="slots"?"Slots":"Availability"
+            )
+          )
+        ),
+        tab==="bookings"&&React.createElement('div',null,
+          bookings.length===0&&React.createElement('p',{style:{fontSize:13,color:"#888"}},"No booking requests yet."),
+          React.createElement('div',{style:{display:"flex",flexDirection:"column",gap:12}},
+            [...bookings].sort((a,b)=>b.createdAt-a.createdAt).map(b=>
+              React.createElement('div',{key:b.id,style:{padding:"14px 16px",border:"0.5px solid #ddd",borderRadius:12,background:"#fff"}},
+                React.createElement('div',{style:{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:8}},
+                  React.createElement('div',null,
+                    React.createElement('span',{style:{fontWeight:500,fontSize:15}},b.name),
+                    React.createElement('span',{style:{fontSize:12,color:"#888",marginLeft:8}},statusLabel(b.status_type),b.className?` — ${b.className}`:"")
+                  ),
+                  React.createElement(Badge,{status:b.status})
+                ),
+                React.createElement('div',{style:{fontSize:13,color:"#888",marginBottom:6}},b.email,b.phone?` · ${b.phone}`:""),
+                React.createElement('div',{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"4px 16px",fontSize:13,color:"#888",marginBottom:8}},
+                  React.createElement('span',null,"Slot: ",React.createElement('b',{style:{color:"#1a1a1a"}},fmtDate(b.slotDate)," ",fmtTime(b.slotTime))),
+                  React.createElement('span',null,"Purpose: ",React.createElement('b',{style:{color:"#1a1a1a"}},purposeLabel(b.purpose)))
+                ),
+                b.purpose==="fitting"&&b.afterSchoolCare&&React.createElement('div',{style:{fontSize:13,color:"#888",marginBottom:8}},"After school care: ",React.createElement('b',{style:{color:"#1a1a1a"}},b.afterSchoolCare)),
+                b.purpose==="consulting"&&React.createElement('div',{style:{fontSize:13,color:"#888",marginBottom:8}},"Topic: ",React.createElement('b',{style:{color:"#1a1a1a"}},b.consultTopic)," · ",b.duration," min"),
+                b.purpose==="rental"&&React.createElement('div',{style:{fontSize:13,background:"#f5f5f5",borderRadius:8,padding:"8px 12px",marginBottom:10,display:"flex",flexDirection:"column",gap:3}},
+                  React.createElement('span',null,React.createElement('b',null,"Items:")," ",b.numItems," · ",React.createElement('b',null,"Size/Age/Class:")," ",b.sizeGroup),
+                  React.createElement('span',null,React.createElement('b',null,"Event:")," ",b.eventName," — ",fmtDate(b.eventDate)),
+                  React.createElement('span',null,React.createElement('b',null,"Pickup:")," ",fmtDate(b.pickupDate)," ",fmtTime(b.pickupTime)),
+                  React.createElement('span',null,React.createElement('b',null,"Drop-off:")," ",fmtDate(b.dropoffDate)," ",fmtTime(b.dropoffTime))
+                ),
+                b.notes&&React.createElement('p',{style:{fontSize:13,margin:"0 0 10px",color:"#888"}},"Notes: ",b.notes),
+                b.status==="pending"&&React.createElement('div',{style:{display:"flex",gap:8}},
+                  React.createElement('button',{onClick:()=>updateStatus(b.id,"approved"),style:{padding:"5px 16px",borderRadius:8,border:"0.5px solid #3b6d11",background:"#eaf3de",color:"#3b6d11",cursor:"pointer",fontSize:13,fontWeight:500}},"Approve"),
+                  React.createElement('button',{onClick:()=>updateStatus(b.id,"cancelled"),style:{padding:"5px 16px",borderRadius:8,border:"0.5px solid #a32d2d",background:"#fcebeb",color:"#a32d2d",cursor:"pointer",fontSize:13,fontWeight:500}},"Decline")
+                ),
+                b.status==="approved"&&React.createElement('button',{onClick:()=>updateStatus(b.id,"cancelled"),style:{padding:"5px 16px",borderRadius:8,border:"0.5px solid #a32d2d",background:"transparent",color:"#a32d2d",cursor:"pointer",fontSize:13}},"Cancel")
+              )
+            )
+          )
+        ),
+        tab==="slots"&&React.createElement(SlotGenerator,{existingSlots:slots,onAdd:addSlots,savedSchedule,onSaveSchedule:saveSchedule,onRemove:removeSlot}),
+        tab==="availability"&&React.createElement('div',null,
+          React.createElement('p',{style:{fontSize:13,color:"#888",marginBottom:14}},"Set available days and hours shown to guests."),
+          React.createElement(AvailabilityEditor,{label:"Costume Fitting hours",settings:fitting,setSettings:f=>setData(d=>({...d,fittingSettings:f}))}),
+          React.createElement(AvailabilityEditor,{label:"Office hours (Pickup & Drop-off)",settings:office,setSettings:o=>setData(d=>({...d,officeSettings:o}))})
+        )
+      );
+    }
+
+    function AvailabilityEditor({label,settings,setSettings}){
+      const [local,setLocal]=useState(settings);
+      const [saved,setSaved]=useState(false);
+      function toggleDay(d){ setLocal(f=>({...f,days:f.days.includes(d)?f.days.filter(x=>x!==d):[...f.days,d]})); setSaved(false); }
+      function save(){ setSettings(local); setSaved(true); setTimeout(()=>setSaved(false),2000); }
+      return React.createElement('div',{style:{display:"flex",flexDirection:"column",gap:12,marginBottom:20,padding:"14px 16px",border:"0.5px solid #ddd",borderRadius:12,background:"#fff"}},
+        React.createElement('p',{style:{margin:0,fontWeight:500,fontSize:14}},label),
+        React.createElement('div',null,
+          React.createElement('label',{style:{fontSize:13,color:"#888"}},"Available days"),
+          React.createElement('div',{style:{display:"flex",gap:6,flexWrap:"wrap",marginTop:6}},
+            DAYS.map(d=>React.createElement('div',{key:d,onClick:()=>toggleDay(d),style:{padding:"5px 12px",borderRadius:20,border:local.days.includes(d)?"1.5px solid #1a1a1a":"0.5px solid #ccc",cursor:"pointer",fontSize:13,fontWeight:local.days.includes(d)?500:400,background:local.days.includes(d)?"#f0f0f0":"transparent"}},d))
+          )
+        ),
+        React.createElement('div',{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}},
+          React.createElement('div',null,React.createElement('label',{style:{fontSize:13,color:"#888"}},"From"),React.createElement('input',{type:"time",value:local.timeFrom,onChange:e=>{setLocal(f=>({...f,timeFrom:e.target.value}));setSaved(false);},style:{width:"100%",marginTop:4}})),
+          React.createElement('div',null,React.createElement('label',{style:{fontSize:13,color:"#888"}},"To"),React.createElement('input',{type:"time",value:local.timeTo,onChange:e=>{setLocal(f=>({...f,timeTo:e.target.value}));setSaved(false);},style:{width:"100%",marginTop:4}}))
+        ),
+        React.createElement('div',null,React.createElement('label',{style:{fontSize:13,color:"#888"}},"Note"),React.createElement('input',{value:local.note,onChange:e=>{setLocal(f=>({...f,note:e.target.value}));setSaved(false);},style:{width:"100%",marginTop:4}})),
+        React.createElement('div',{style:{background:"#f5f5f5",borderRadius:8,padding:"8px 12px",fontSize:13,color:"#888"}},"Preview: ",React.createElement('b',{style:{color:"#1a1a1a"}},availText(local))),
+        React.createElement('button',{onClick:save,style:{padding:"9px",borderRadius:8,border:"none",background:"#1a1a1a",color:"#fff",cursor:"pointer",fontWeight:500,width:"100%"}},saved?"Saved!":"Save changes")
+      );
+    }
+
+    function SlotGenerator({existingSlots,onAdd,savedSchedule,onSaveSchedule,onRemove}){
+      const [s,setS]=useState(savedSchedule||DEFAULT_SCHEDULE);
+      const [preview,setPreview]=useState([]);
+      const [showPreview,setShowPreview]=useState(false);
+      const [newExc,setNewExc]=useState("");
+      const [generated,setGenerated]=useState(false);
+      function upd(k,v){ setS(p=>({...p,[k]:v})); setShowPreview(false); setGenerated(false); }
+      function toggleDay(d){ upd("activeDays",s.activeDays.includes(d)?s.activeDays.filter(x=>x!==d):[...s.activeDays,d]); }
+      function addExc(){ if(!newExc||s.exceptions.includes(newExc))return; upd("exceptions",[...s.exceptions,newExc]); setNewExc(""); }
+      function removeExc(d){ upd("exceptions",s.exceptions.filter(x=>x!==d)); }
+      const times=s.useCustomTimes?s.customTimes:timeOptions(s.timeFrom,s.timeTo,s.interval);
+      function handlePreview(){ setPreview(generateSlots({...s,times},existingSlots)); setShowPreview(true); setGenerated(false); }
+      function handleAdd(){ onAdd(generateSlots({...s,times},existingSlots)); setGenerated(true); setShowPreview(false); }
+      const groupedPreview={};
+      preview.forEach(sl=>{ if(!groupedPreview[sl.date]) groupedPreview[sl.date]=[]; groupedPreview[sl.date].push(sl.time); });
+      return React.createElement('div',{style:{display:"flex",flexDirection:"column",gap:14}},
+        React.createElement('div',{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}},
+          React.createElement('div',null,React.createElement('label',{style:{fontSize:13,color:"#888"}},"Start date"),React.createElement('input',{type:"date",value:s.dateFrom,onChange:e=>upd("dateFrom",e.target.value),style:{width:"100%",marginTop:4}})),
+          React.createElement('div',null,React.createElement('label',{style:{fontSize:13,color:"#888"}},"End date"),React.createElement('input',{type:"date",value:s.dateTo,onChange:e=>upd("dateTo",e.target.value),style:{width:"100%",marginTop:4}}))
+        ),
+        React.createElement('div',null,
+          React.createElement('label',{style:{fontSize:13,color:"#888"}},"Active days"),
+          React.createElement('div',{style:{display:"flex",gap:6,flexWrap:"wrap",marginTop:6}},
+            DAYS.map(d=>React.createElement('div',{key:d,onClick:()=>toggleDay(d),style:{padding:"5px 12px",borderRadius:20,border:s.activeDays.includes(d)?"1.5px solid #1a1a1a":"0.5px solid #ccc",cursor:"pointer",fontSize:13,fontWeight:s.activeDays.includes(d)?500:400,background:s.activeDays.includes(d)?"#f0f0f0":"transparent",opacity:["Sat","Sun"].includes(d)?0.4:1}},d))
+          )
+        ),
+        React.createElement('div',null,
+          React.createElement('div',{style:{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:8}},
+            React.createElement('label',{style:{fontSize:13,color:"#888"}},"Time slots"),
+            React.createElement('div',{style:{display:"flex",gap:6}},
+              ["Auto repeat","Custom times"].map((lbl,i)=>React.createElement('div',{key:i,onClick:()=>upd("useCustomTimes",i===1),style:{padding:"3px 12px",borderRadius:20,border:(s.useCustomTimes===(i===1))?"1.5px solid #1a1a1a":"0.5px solid #ccc",cursor:"pointer",fontSize:12,background:(s.useCustomTimes===(i===1))?"#f0f0f0":"transparent"}},lbl))
+            )
+          ),
+          !s.useCustomTimes?React.createElement('div',{style:{display:"flex",flexDirection:"column",gap:8}},
+            React.createElement('div',{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}},
+              React.createElement('div',null,React.createElement('label',{style:{fontSize:12,color:"#888"}},"From"),React.createElement('input',{type:"time",value:s.timeFrom,onChange:e=>upd("timeFrom",e.target.value),style:{width:"100%",marginTop:4}})),
+              React.createElement('div',null,React.createElement('label',{style:{fontSize:12,color:"#888"}},"To"),React.createElement('input',{type:"time",value:s.timeTo,onChange:e=>upd("timeTo",e.target.value),style:{width:"100%",marginTop:4}}))
+            ),
+            React.createElement('div',{style:{display:"flex",gap:6,flexWrap:"wrap"}},
+              [15,30,45,60].map(i=>React.createElement('div',{key:i,onClick:()=>upd("interval",i),style:{padding:"5px 14px",borderRadius:20,border:s.interval===i?"1.5px solid #1a1a1a":"0.5px solid #ccc",cursor:"pointer",fontSize:13,background:s.interval===i?"#f0f0f0":"transparent"}},`every ${i} min`))
+            ),
+            React.createElement('div',{style:{fontSize:12,color:"#888",background:"#f5f5f5",borderRadius:8,padding:"8px 10px"}},timeOptions(s.timeFrom,s.timeTo,s.interval).map(fmtTime).join(", ")||"—")
+          ):React.createElement('div',null,
+            React.createElement('div',{style:{display:"flex",gap:6,flexWrap:"wrap",marginBottom:8}},
+              s.customTimes.map(t=>React.createElement('div',{key:t,style:{display:"flex",alignItems:"center",gap:4,padding:"4px 10px",borderRadius:20,background:"#f0f0f0",fontSize:13}},fmtTime(t),React.createElement('span',{onClick:()=>upd("customTimes",s.customTimes.filter(x=>x!==t)),style:{cursor:"pointer",color:"#888",fontSize:14}},"×")))
+            ),
+            React.createElement('div',{style:{display:"flex",gap:8}},
+              React.createElement('input',{type:"time",id:"ctInput",style:{flex:1}}),
+              React.createElement('button',{onClick:()=>{const v=document.getElementById("ctInput").value;if(v&&!s.customTimes.includes(v))upd("customTimes",[...s.customTimes,v].sort());},style:{padding:"0 14px",borderRadius:8,border:"0.5px solid #ccc",background:"transparent",cursor:"pointer",fontSize:13,width:"auto"}},"+ Add")
+            )
+          )
+        ),
+        React.createElement('div',null,
+          React.createElement('label',{style:{fontSize:13,color:"#888"}},"Exceptions"),
+          React.createElement('div',{style:{display:"flex",gap:6,flexWrap:"wrap",margin:"6px 0"}},
+            s.exceptions.map(d=>React.createElement('div',{key:d,style:{display:"flex",alignItems:"center",gap:4,padding:"4px 10px",borderRadius:20,background:"#fcebeb",fontSize:12,color:"#a32d2d"}},fmtDate(d),React.createElement('span',{onClick:()=>removeExc(d),style:{cursor:"pointer",fontSize:14}},"×")))
+          ),
+          React.createElement('div',{style:{display:"flex",gap:8}},
+            React.createElement('input',{type:"date",value:newExc,onChange:e=>setNewExc(e.target.value),style:{flex:1}}),
+            React.createElement('button',{onClick:addExc,style:{padding:"0 14px",borderRadius:8,border:"0.5px solid #ccc",background:"transparent",cursor:"pointer",fontSize:13,width:"auto"}},"Exclude")
+          )
+        ),
+        React.createElement('div',{style:{display:"flex",gap:8,flexWrap:"wrap"}},
+          React.createElement('button',{onClick:handlePreview,disabled:!s.dateFrom||!s.dateTo,style:{flex:1,minWidth:100,padding:"9px",borderRadius:8,border:"0.5px solid #ccc",background:"transparent",cursor:"pointer",fontSize:13,opacity:(!s.dateFrom||!s.dateTo)?0.4:1,width:"auto"}},"Preview"),
+          React.createElement('button',{onClick:()=>onSaveSchedule(s),style:{flex:1,minWidth:100,padding:"9px",borderRadius:8,border:"0.5px solid #ccc",background:"transparent",cursor:"pointer",fontSize:13,width:"auto"}},"Save template"),
+          React.createElement('button',{onClick:handleAdd,disabled:!s.dateFrom||!s.dateTo,style:{flex:2,minWidth:120,padding:"9px",borderRadius:8,border:"none",background:"#1a1a1a",color:"#fff",cursor:"pointer",fontWeight:500,fontSize:13,opacity:(!s.dateFrom||!s.dateTo)?0.4:1,width:"auto"}},"Generate slots")
+        ),
+        generated&&React.createElement('p',{style:{fontSize:13,color:"#3b6d11",background:"#eaf3de",borderRadius:8,padding:"8px 12px",margin:0}},"Slots added!"),
+        showPreview&&React.createElement('div',null,
+          React.createElement('p',{style:{fontSize:13,fontWeight:500,margin:"0 0 8px"}},`${preview.length} slots to be created:`),
+          React.createElement('div',{style:{maxHeight:180,overflowY:"auto",display:"flex",flexDirection:"column",gap:4}},
+            Object.entries(groupedPreview).sort().map(([date,ts])=>React.createElement('div',{key:date,style:{display:"flex",gap:8,fontSize:13}},React.createElement('span',{style:{color:"#888",minWidth:140}},fmtDate(date)),React.createElement('span',null,ts.map(fmtTime).join(", "))))
+          )
+        ),
+        existingSlots.length>0&&React.createElement('div',{style:{marginTop:20}},
+          React.createElement('p',{style:{fontSize:13,fontWeight:500,margin:"0 0 10px"}},`Current slots (${existingSlots.filter(s=>!s.booked).length} open · ${existingSlots.filter(s=>s.booked).length} booked)`),
+          React.createElement('div',{style:{display:"flex",flexDirection:"column",gap:6,maxHeight:240,overflowY:"auto"}},
+            [...existingSlots].sort((a,b)=>a.date+a.time>b.date+b.time?1:-1).map(s=>React.createElement('div',{key:s.id,style:{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"8px 12px",border:"0.5px solid #ddd",borderRadius:8,background:"#fff",fontSize:13}},
+              React.createElement('span',null,fmtDate(s.date)," — ",fmtTime(s.time)),
+              React.createElement('div',{style:{display:"flex",gap:8,alignItems:"center"}},
+                s.booked&&React.createElement('span',{style:{fontSize:12,color:"#854f0b",background:"#faeeda",padding:"2px 8px",borderRadius:20}},"Booked"),
+                !s.booked&&React.createElement('button',{onClick:()=>onRemove(s.id),style:{fontSize:12,color:"#888",background:"none",border:"none",cursor:"pointer",width:"auto"}},"Remove")
+              )
+            ))
+          )
+        )
+      );
+    }
+
+    function BookingForm({data,setData,onDone}){
+      const slots=(data.slots||[]).filter(s=>!s.booked&&s.date>=new Date().toISOString().slice(0,10));
+      const allSlots=data.slots||[];
+      const fitting=data.fittingSettings||DEFAULT_FITTING;
+      const office=data.officeSettings||DEFAULT_OFFICE;
+      const [step,setStep]=useState(1);
+      const [f,setF]=useState({name:"",email:"",phone:"",status_type:"",className:"",purpose:"",slotId:"",notes:"",duration:30,afterSchoolCare:"",consultTopic:"",numItems:"",sizeGroup:"",eventName:"",eventDate:"",pickupDate:"",pickupTime:"",dropoffDate:"",dropoffTime:""});
+      const [submitted,setSubmitted]=useState(false);
+      const [submitting,setSubmitting]=useState(false);
+      function set(k,v){ setF(p=>({...p,[k]:v})); }
+      const pickupOk=!f.pickupDate||isDateAllowed(f.pickupDate,office);
+      const dropoffOk=!f.dropoffDate||isDateAllowed(f.dropoffDate,office);
+
+      async function submit(){
+        const slot=slots.find(s=>s.id===f.slotId);
+        if(!slot) return;
+        setSubmitting(true);
+        const booking={id:genId(),...f,slotDate:slot.date,slotTime:slot.time,status:"pending",createdAt:Date.now()};
+        setData(d=>({...d,bookings:[...(d.bookings||[]),booking],slots:(d.slots||[]).map(s=>s.id===f.slotId?{...s,booked:true}:s)}));
+        try { await fetch(GAS_URL,{method:"POST",body:JSON.stringify(booking),mode:"no-cors"}); } catch(e){}
+        setSubmitting(false);
+        setSubmitted({...booking,slotDate:slot.date,slotTime:slot.time});
+      }
+
+      const step1ok=f.name&&f.email&&f.status_type&&(f.status_type!=="student"||f.className);
+      const step2ok=f.purpose&&f.slotId&&(f.purpose!=="fitting"||f.afterSchoolCare)&&(f.purpose!=="consulting"||(f.consultTopic&&f.duration));
+      const step3ok=f.purpose!=="rental"||(f.numItems&&f.sizeGroup&&f.eventName&&f.eventDate&&pickupOk&&dropoffOk);
+
+      if(submitted){
+        const calLink=makeGCalLink(submitted);
+        return React.createElement('div',{style:{display:"flex",flexDirection:"column",gap:16,padding:"8px 0"}},
+          React.createElement('div',{style:{textAlign:"center",padding:"24px 0 8px"}},
+            React.createElement('div',{style:{fontSize:40,marginBottom:10}},"✓"),
+            React.createElement('h2',{style:{fontWeight:500,fontSize:20,marginBottom:6}},"Request submitted!"),
+            React.createElement('p',{style:{color:"#888",fontSize:14,margin:0}},"We've received your booking request.")
+          ),
+          React.createElement('div',{style:{background:"#f5f5f5",borderRadius:12,padding:"14px 16px",fontSize:13,display:"flex",flexDirection:"column",gap:4}},
+            React.createElement('p',{style:{margin:0,fontWeight:500}},"Submission summary"),
+            React.createElement('p',{style:{margin:0,color:"#888"}},"Name: ",React.createElement('b',{style:{color:"#1a1a1a"}},submitted.name)),
+            React.createElement('p',{style:{margin:0,color:"#888"}},"Purpose: ",React.createElement('b',{style:{color:"#1a1a1a"}},purposeLabel(submitted.purpose))),
+            React.createElement('p',{style:{margin:0,color:"#888"}},"Requested slot: ",React.createElement('b',{style:{color:"#1a1a1a"}},fmtDate(submitted.slotDate)," at ",fmtTime(submitted.slotTime)))
+          ),
+          React.createElement('div',{style:{background:"#eaf3de",border:"0.5px solid #3b6d11",borderRadius:12,padding:"14px 16px",fontSize:13,color:"#27500a"}},
+            React.createElement('p',{style:{margin:"0 0 6px",fontWeight:500}},"What happens next?"),
+            React.createElement('p',{style:{margin:0}},"The Costume Dept team will review your request and send you a confirmation email. Please wait for approval before visiting.")
+          ),
+          React.createElement('a',{href:calLink,target:"_blank",rel:"noreferrer",style:{display:"flex",alignItems:"center",justifyContent:"center",gap:8,padding:"12px",borderRadius:10,border:"0.5px solid #ccc",background:"#fff",color:"#1a1a1a",textDecoration:"none",fontSize:14,fontWeight:500}},
+            React.createElement('span',{style:{fontSize:18}},"📅")," Add to Google Calendar"
+          ),
+          React.createElement('p',{style:{fontSize:12,color:"#888",textAlign:"center",margin:0}},"This saves the requested time as a reminder. It is not a confirmed booking yet."),
+          React.createElement('button',{onClick:onDone,style:{padding:"10px",borderRadius:8,border:"none",background:"#1a1a1a",color:"#fff",cursor:"pointer",fontWeight:500,width:"100%"}},"Done")
+        );
+      }
+
+      return React.createElement('div',null,
+        React.createElement('div',{style:{display:"flex",gap:6,marginBottom:20}},
+          [1,2,3].map(n=>React.createElement('div',{key:n,style:{flex:1,height:4,borderRadius:4,background:step>=n?"#1a1a1a":"#ddd"}}))
+        ),
+        step===1&&React.createElement('div',{style:{display:"flex",flexDirection:"column",gap:12}},
+          React.createElement('h3',{style:{fontWeight:500,fontSize:16,margin:0}},"Your details"),
+          React.createElement('input',{placeholder:"Full name *",value:f.name,onChange:e=>set("name",e.target.value)}),
+          React.createElement('input',{placeholder:"Email address *",type:"email",value:f.email,onChange:e=>set("email",e.target.value)}),
+          React.createElement('input',{placeholder:"Phone number",value:f.phone,onChange:e=>set("phone",e.target.value)}),
+          React.createElement('div',null,
+            React.createElement('label',{style:{fontSize:13,color:"#888"}},"Status *"),
+            React.createElement('div',{style:{display:"flex",flexDirection:"column",gap:8,marginTop:6}},
+              [{id:"outsider",label:"Outsider"},{id:"teacher",label:"Heart Teacher"},{id:"student",label:"Student"}].map(s=>
+                React.createElement(SelectableOption,{key:s.id,label:s.label,selected:f.status_type===s.id,onClick:()=>set("status_type",s.id)})
+              )
+            )
+          ),
+          f.status_type==="student"&&React.createElement('input',{placeholder:"Class name *",value:f.className,onChange:e=>set("className",e.target.value)}),
+          React.createElement('button',{disabled:!step1ok,onClick:()=>setStep(2),style:{marginTop:4,padding:"10px",borderRadius:8,border:"none",background:"#1a1a1a",color:"#fff",cursor:"pointer",fontWeight:500,opacity:step1ok?1:0.4,width:"100%"}},"Continue")
+        ),
+        step===2&&React.createElement('div',{style:{display:"flex",flexDirection:"column",gap:14}},
+          React.createElement('h3',{style:{fontWeight:500,fontSize:16,margin:0}},"Booking purpose"),
+          React.createElement('div',{style:{display:"flex",flexDirection:"column",gap:8}},
+            [{id:"rental",label:"Costume Rental"},{id:"fitting",label:"Costume Fitting"},{id:"consulting",label:"Consulting"}].map(p=>
+              React.createElement(SelectableOption,{key:p.id,label:p.label,selected:f.purpose===p.id,onClick:()=>set("purpose",p.id)})
+            )
+          ),
+          f.purpose==="fitting"&&React.createElement('div',{style:{background:"#f5f5f5",borderRadius:10,padding:"12px 14px",fontSize:13,display:"flex",flexDirection:"column",gap:10}},
+            React.createElement('p',{style:{margin:0,fontWeight:500}},"Fitting availability"),
+            React.createElement('p',{style:{margin:0,color:"#888"}},availText(fitting)),
+            React.createElement('div',null,
+              React.createElement('label',{style:{fontSize:13,color:"#888"}},"Are you in after school care? *"),
+              React.createElement('div',{style:{display:"flex",gap:8,marginTop:6}},
+                ["Yes","No"].map(v=>React.createElement('div',{key:v,onClick:()=>set("afterSchoolCare",v),style:{flex:1,padding:"10px",border:f.afterSchoolCare===v?"2px solid #1a1a1a":"0.5px solid #ddd",borderRadius:10,cursor:"pointer",fontSize:13,textAlign:"center",fontWeight:f.afterSchoolCare===v?500:400,background:f.afterSchoolCare===v?"#f0f0f0":"transparent",display:"flex",alignItems:"center",justifyContent:"center",gap:6}},v,f.afterSchoolCare===v&&React.createElement('span',null,"✓")))
+              )
+            )
+          ),
+          f.purpose==="consulting"&&React.createElement('div',{style:{display:"flex",flexDirection:"column",gap:10}},
+            React.createElement('div',null,
+              React.createElement('label',{style:{fontSize:13,color:"#888"}},"Consulting topic *"),
+              React.createElement('input',{placeholder:"e.g. Costume design, fabric sourcing...",value:f.consultTopic||"",onChange:e=>set("consultTopic",e.target.value),style:{width:"100%",marginTop:4}})
+            ),
+            React.createElement('div',null,
+              React.createElement('label',{style:{fontSize:13,color:"#888"}},"Time needed *"),
+              React.createElement('select',{value:f.duration,onChange:e=>set("duration",+e.target.value),style:{width:"100%",marginTop:4}},
+                DURATIONS.map(d=>React.createElement('option',{key:d,value:d},`${d} minutes`))
+              )
+            )
+          ),
+          f.purpose&&React.createElement('div',null,
+            React.createElement('label',{style:{fontSize:13,fontWeight:500,marginBottom:10,display:"block"}},"Select a date & time *"),
+            React.createElement(CalendarPicker,{slots:allSlots,selectedId:f.slotId,onSelect:id=>set("slotId",id)})
+          ),
+          React.createElement('textarea',{placeholder:"Additional notes (optional)",value:f.notes,onChange:e=>set("notes",e.target.value),rows:2,style:{resize:"vertical",width:"100%"}}),
+          React.createElement('div',{style:{display:"flex",gap:8}},
+            React.createElement('button',{onClick:()=>setStep(1),style:{flex:1,padding:"10px",borderRadius:8,border:"0.5px solid #ccc",background:"transparent",cursor:"pointer",width:"auto"}},"Back"),
+            React.createElement('button',{disabled:!step2ok,onClick:()=>setStep(3),style:{flex:2,padding:"10px",borderRadius:8,border:"none",background:"#1a1a1a",color:"#fff",cursor:"pointer",fontWeight:500,opacity:step2ok?1:0.4,width:"auto"}},"Continue")
+          )
+        ),
+        step===3&&React.createElement('div',{style:{display:"flex",flexDirection:"column",gap:12}},
+          f.purpose==="rental"?React.createElement(React.Fragment,null,
+            React.createElement('h3',{style:{fontWeight:500,fontSize:16,margin:0}},"Costume rental details"),
+            React.createElement('input',{placeholder:"Number of items *",value:f.numItems,onChange:e=>set("numItems",e.target.value)}),
+            React.createElement('input',{placeholder:"Size / Age group / Class *",value:f.sizeGroup,onChange:e=>set("sizeGroup",e.target.value)}),
+            React.createElement('input',{placeholder:"Event name *",value:f.eventName,onChange:e=>set("eventName",e.target.value)}),
+            React.createElement('div',null,React.createElement('label',{style:{fontSize:13,color:"#888"}},"Event date *"),React.createElement('input',{type:"date",value:f.eventDate,onChange:e=>set("eventDate",e.target.value),style:{width:"100%",marginTop:4}})),
+            React.createElement('div',{style:{background:"#f5f5f5",borderRadius:10,padding:"10px 12px",fontSize:13,color:"#888"}},"Office hours: ",React.createElement('b',{style:{color:"#1a1a1a"}},availText(office))),
+            React.createElement('div',{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}},
+              React.createElement('div',null,
+                React.createElement('label',{style:{fontSize:13,color:"#888"}},"Pickup date"),
+                React.createElement('input',{type:"date",value:f.pickupDate,onChange:e=>{set("pickupDate",e.target.value);set("pickupTime","");},style:{width:"100%",marginTop:4}}),
+                f.pickupDate&&!isDateAllowed(f.pickupDate,office)&&React.createElement('p',{style:{fontSize:12,color:"#a32d2d",margin:"4px 0 0"}},`Not available. Pick a ${office.days.join(", ")}.`)
+              ),
+              React.createElement('div',null,
+                React.createElement('label',{style:{fontSize:13,color:"#888"}},"Pickup time"),
+                React.createElement('select',{value:f.pickupTime,onChange:e=>set("pickupTime",e.target.value),style:{width:"100%",marginTop:4}},
+                  [React.createElement('option',{key:"",value:""},"Select time"),...timeOptions(office.timeFrom,office.timeTo,15).map(t=>React.createElement('option',{key:t,value:t},fmtTime(t)))]
+                )
+              )
+            ),
+            React.createElement('div',{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}},
+              React.createElement('div',null,
+                React.createElement('label',{style:{fontSize:13,color:"#888"}},"Drop-off date"),
+                React.createElement('input',{type:"date",value:f.dropoffDate,onChange:e=>{set("dropoffDate",e.target.value);set("dropoffTime","");},style:{width:"100%",marginTop:4}}),
+                f.dropoffDate&&!isDateAllowed(f.dropoffDate,office)&&React.createElement('p',{style:{fontSize:12,color:"#a32d2d",margin:"4px 0 0"}},`Not available. Pick a ${office.days.join(", ")}.`)
+              ),
+              React.createElement('div',null,
+                React.createElement('label',{style:{fontSize:13,color:"#888"}},"Drop-off time"),
+                React.createElement('select',{value:f.dropoffTime,onChange:e=>set("dropoffTime",e.target.value),style:{width:"100%",marginTop:4}},
+                  [React.createElement('option',{key:"",value:""},"Select time"),...timeOptions(office.timeFrom,office.timeTo,15).map(t=>React.createElement('option',{key:t,value:t},fmtTime(t)))]
+                )
+              )
+            )
+          ):React.createElement(React.Fragment,null,
+            React.createElement('h3',{style:{fontWeight:500,fontSize:16,margin:0}},"Review & confirm"),
+            React.createElement('div',{style:{background:"#f5f5f5",borderRadius:10,padding:"12px 14px",fontSize:13,display:"flex",flexDirection:"column",gap:4}},
+              React.createElement('p',{style:{margin:0}},React.createElement('b',null,f.name)," — ",statusLabel(f.status_type),f.className?`, ${f.className}`:""),
+              React.createElement('p',{style:{margin:0,color:"#888"}},f.email,f.phone?` · ${f.phone}`:""),
+              React.createElement('p',{style:{margin:0,color:"#888"}},"Purpose: ",purposeLabel(f.purpose),f.purpose==="consulting"?` — ${f.consultTopic} (${f.duration} min)`:""),
+              f.purpose==="fitting"&&React.createElement('p',{style:{margin:0,color:"#888"}},"After school care: ",f.afterSchoolCare),
+              React.createElement('p',{style:{margin:0,color:"#888"}},"Slot: ",React.createElement('b',{style:{color:"#1a1a1a"}},fmtDate((data.slots||[]).find(s=>s.id===f.slotId)?.date)," at ",fmtTime((data.slots||[]).find(s=>s.id===f.slotId)?.time)))
+            )
+          ),
+          React.createElement('div',{style:{display:"flex",gap:8}},
+            React.createElement('button',{onClick:()=>setStep(2),style:{flex:1,padding:"10px",borderRadius:8,border:"0.5px solid #ccc",background:"transparent",cursor:"pointer",width:"auto"}},"Back"),
+            React.createElement('button',{onClick:submit,disabled:!step3ok||submitting,style:{flex:2,padding:"10px",borderRadius:8,border:"none",background:"#1a1a1a",color:"#fff",cursor:"pointer",fontWeight:500,opacity:(!step3ok||submitting)?0.4:1,width:"auto"}},submitting?"Sending...":"Submit request")
+          )
+        )
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(React.createElement(App));
+  </script>
+</body>
+</html>
