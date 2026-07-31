@@ -21,7 +21,7 @@
     const { useState, useEffect } = React;
 
     const STORAGE_KEY = "costume-booking-v6";
-    const GAS_URL = "https://cff-booking-form.netlify.app/.netlify/functions/send-email";
+    const GAS_URL = "https://script.google.com/a/macros/theheartofriverdale.com/s/AKfycbwtnggoXYEIm6bzxMVNFqp8s7dxK6n1xOt_aMvo8US-IutaySeWHNtFDHza-EYiT5I/exec";
     const DURATIONS = [15, 30, 45, 60, 90];
     const DAYS = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
     const DEFAULT_FITTING = { days:["Mon","Tue","Thu","Fri"], timeFrom:"16:00", timeTo:"17:00", note:"Excluding public holidays" };
@@ -172,6 +172,8 @@
       useEffect(()=>{
         const saved=localStorage.getItem(STORAGE_KEY);
         if(saved) setDataState(JSON.parse(saved));
+        const savedSettings=localStorage.getItem(SETTINGS_KEY);
+        if(savedSettings) setSettings(JSON.parse(savedSettings));
         setLoading(false);
       },[]);
 
